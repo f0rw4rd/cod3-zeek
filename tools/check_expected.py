@@ -12,8 +12,9 @@ redefs).
 Runs inside the toolchain container:
 
     tools/run-zeek.sh python3 tools/check_expected.py [TRACE_GLOB ...] [-v]
+    python3 tools/check_expected.py --dir examples      # the zkg test_command
 
-Exit status is non-zero when any test trace fails.
+Exit status is non-zero when any test trace fails or no trace is found.
 """
 
 from __future__ import annotations
@@ -71,11 +72,19 @@ def run_trace(pcap: Path, zeek_args: list[str]) -> tuple[list[dict], list[str]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("globs", nargs="*", default=["*/*.pcap*"], help="trace globs under testing/Traces")
+    ap.add_argument("globs", nargs="*", help="trace globs under the trace directory (default: every trace)")
+    ap.add_argument("--dir", type=Path, default=TRACES,
+                    help="trace directory (default: testing/Traces; --dir examples uses the bundled capture)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print each notice message")
     args = ap.parse_args()
 
-    pcaps = sorted({p for g in args.globs for p in TRACES.glob(g) if p.suffix in (".pcap", ".pcapng")})
+    traces = args.dir if args.dir.is_absolute() else ROOT / args.dir
+    # testing/Traces has one folder per section; --dir folders are flat.
+    globs = args.globs or (["*/*.pcap*"] if traces == TRACES else ["*.pcap*"])
+    pcaps = sorted({p for g in globs for p in traces.glob(g) if p.suffix in (".pcap", ".pcapng")})
+    if not pcaps:
+        print(f"no traces found in {traces}", file=sys.stderr)
+        return 1
     failed = passed = info = 0
     for pcap in pcaps:
         sidecar = pcap.with_suffix(".json")
@@ -83,7 +92,7 @@ def main() -> int:
         expected = meta.get("expected_notices")
         notices, violations = run_trace(pcap, list(meta.get("zeek_args") or []))
         got = sorted({n["note"] for n in notices})
-        name = str(pcap.relative_to(TRACES).with_suffix(""))
+        name = str(pcap.relative_to(traces).with_suffix(""))
 
         # Optional: {note: source address} that notice must name as src.
         wrong_src = []

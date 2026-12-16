@@ -1,0 +1,14 @@
+{
+  "trace": "engineering_file_download",
+  "runtime": "CODESYS Control for Linux SL 4.22.0.0 (core 3.5.22.30)",
+  "client": "CODESYS V3.5 SP22 Patch 2",
+  "auth_mode": "ONLY_ASYMMETRIC",
+  "encryption": "none",
+  "timeline": [
+    "session create, asymmetric login as admin",
+    "set operating mode: debug",
+    "write a 16 KiB file to $PlcLogic$ in 1 KiB chunks",
+    "logout"
+  ],
+  "expected_notices": []
+}
