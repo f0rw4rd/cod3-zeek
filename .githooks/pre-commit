@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Refuse commits authored/committed under an AI-agent or placeholder identity,
+# and refuse pcaps that still carry lab identities (fail-closed anonymizer check).
+set -u
+. "$(git rev-parse --show-toplevel)/.githooks/lib-agent-patterns.sh"
+
+fail=0
+for who in "$(git var GIT_AUTHOR_IDENT)" "$(git var GIT_COMMITTER_IDENT)"; do
+    ident=${who% *}        # drop timezone
+    ident=${ident% *}      # drop timestamp
+    if agent_ident_hit "$ident"; then
+        echo "ERROR: blocked commit identity: $ident" >&2
+        echo "Set a real identity: git config user.name/user.email" >&2
+        fail=1
+    fi
+done
+
+# --- pcap identity guard -----------------------------------------------------
+# The anonymizer is fail-closed: with no .cod3-private.yaml found, every pcap
+# counts as doxing. tools/anonymize_pcap.py --check exits 0 only when clean.
+files=$(git diff --cached --name-only --diff-filter=ACMR | grep -Ei '\.(pcap|pcapng|cap)$' || true)
+if [ -n "$files" ] && [ -f "$(git rev-parse --show-toplevel)/tools/anonymize_pcap.py" ]; then
+    for f in $files; do
+        [ -f "$f" ] || continue
+        if ! python3 "$(git rev-parse --show-toplevel)/tools/anonymize_pcap.py" --check "$f" >/dev/null 2>&1; then
+            echo "ERROR: staged pcap '$f' carries lab identities (or no .cod3-private.yaml config found)." >&2
+            echo "Anonymize first:  python3 tools/anonymize_pcap.py <in> <out>  -- then stage <out>." >&2
+            fail=1
+        fi
+    done
+fi
+
+exit "$fail"

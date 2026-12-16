@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+/tmp/
+/build/
+.cod3-private.yaml
+/*.log
+/testing/Traces/

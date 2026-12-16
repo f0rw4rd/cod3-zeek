@@ -1,0 +1,68 @@
+# Zeek-specific glue: protocol confirmation/rejection and conversion of the
+# parser's state into the tuples the .evt events hand to Zeek.
+
+module Zeek_CODESYS;
+
+import CODESYS;
+import zeek;
+
+# --- DPD -------------------------------------------------------------------
+
+on CODESYS::Datagram::%done {
+    if (self.kind != CODESYS::Kind::Unknown && self.kind != CODESYS::Kind::Empty)
+        zeek::confirm_protocol();
+}
+
+on CODESYS::GatewayFrame::%done {
+    zeek::confirm_protocol();
+}
+
+on CODESYS::TCPFrame::%synced {
+    zeek::weird("codesys_resynchronized");
+}
+
+on CODESYS::GatewayFrame::%synced {
+    zeek::weird("codesys_resynchronized");
+}
+
+on CODESYS::TCPStream::%error(msg: string) {
+    zeek::reject_protocol("CODESYS block-driver framing error: %s" % msg);
+}
+
+on CODESYS::SEFrame::%error(msg: string) {
+    zeek::reject_protocol("CODESYS SE framing error: %s" % msg);
+}
+
+on CODESYS::GatewayStream::%error(msg: string) {
+    zeek::reject_protocol("CODESYS gateway framing error: %s" % msg);
+}
+
+on CODESYS::UDPPacket::%error(msg: string) {
+    zeek::reject_protocol("CODESYS UDP datagram error: %s" % msg);
+}
+
+# --- Conversions -----------------------------------------------------------
+
+# CODESYS::Header: msg_type, hop_count, packet_info, recv_addr, send_addr, datagram_len
+public type Header = tuple<msg_type: uint64, hop_count: uint64, packet_info: uint64, recv_addr: bytes, send_addr: bytes,
+                                                   datagram_len: uint64>;
+
+public function header(dg: CODESYS::Datagram): Header {
+    return (dg.msg_type, dg.hop_count, dg.packet_info, dg.recv_addr, dg.send_addr, dg.datagram_len);
+}
+
+# Gateway frames carry no router header.
+public function no_header(): Header {
+    return (0, 0, 0, b"", b"", 0);
+}
+
+# CODESYS::Service
+public type Service = tuple<token: bytes, seq: uint64, ack: uint64, from_client: bool, group: uint64,
+                            subgroup: uint64, command: uint64, session: uint64, content_size: uint64,
+                            payload_len: uint64, crc_ok: bool, reassembled: bool, tags_ok: bool, tags_truncated: bool,
+                            tags: vector<CODESYS::TagRec>>;
+
+public function service(m: CODESYS::ServiceMsg): Service {
+    return (m.token, m.seq, m.ack, m.from_client, m.group, m.subgroup, m.command, m.session,
+            m.content_size, m.payload_len, m.crc_ok, m.reassembled, m.tags_ok, m.tags_truncated, m.tags);
+}

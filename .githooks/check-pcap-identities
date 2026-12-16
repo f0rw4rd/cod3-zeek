@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Refuse commits that add pcap/pcapng files still carrying lab identities.
+# The anonymizer is fail-closed: with no identity config found, every pcap
+# counts as doxing.
+set -u
+files=$(git diff --cached --name-only --diff-filter=ACMR | grep -Ei '\.(pcap|pcapng|cap)$' || true)
+[ -n "$files" ] || exit 0
+tool="$(git rev-parse --show-toplevel)/tools/anonymize_pcap.py"
+[ -f "$tool" ] || exit 0
+fail=0
+for f in $files; do
+    [ -f "$f" ] || continue
+    if python3 "$tool" --check "$f" >/dev/null 2>&1; then
+        echo "  ok   $f"
+    else
+        echo "  DOX  $f (identities found or no config; run: python3 $tool <file> <anon.pcap>)"
+        fail=1
+    fi
+done
+if [ "$fail" -ne 0 ]; then
+    echo "" >&2
+    echo "commit refused: staged pcaps carry lab identities (or no .cod3-private.yaml was found)." >&2
+    echo "Anonymize first:  python3 tools/anonymize_pcap.py <in> <out>  -- then stage <out>." >&2
+    exit 1
+fi
+exit 0

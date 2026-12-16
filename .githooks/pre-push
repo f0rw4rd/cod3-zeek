@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Re-check every commit about to be pushed, so agent commits made with
+# `git commit --no-verify` (or on another machine) cannot reach the remote.
+set -u
+. "$(git rev-parse --show-toplevel)/.githooks/lib-agent-patterns.sh"
+
+zero=0000000000000000000000000000000000000000
+fail=0
+msg=$(mktemp)
+trap 'rm -f "$msg"' EXIT
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue            # branch deletion
+    if [ "$remote_sha" != "$zero" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        range="$remote_sha..$local_sha"
+    else
+        # New branch, or the remote tip is not fetched yet: check every
+        # commit not already on a known remote-tracking ref.
+        range="$local_sha --not --remotes"
+    fi
+    if ! commits=$(git rev-list $range); then
+        echo "ERROR: pre-push could not list commits for $local_ref; refusing push." >&2
+        exit 1
+    fi
+    for c in $commits; do
+        git log -1 --format=%B "$c" > "$msg"
+        if hits=$(agent_msg_hit "$msg"); then
+            echo "ERROR: $(git log -1 --format='%h %s' "$c"): AI-agent attribution in message:" >&2
+            printf '  %s\n' "$hits" >&2
+            fail=1
+        fi
+        for ident in "$(git log -1 --format='%an <%ae>' "$c")" "$(git log -1 --format='%cn <%ce>' "$c")"; do
+            if agent_ident_hit "$ident"; then
+                echo "ERROR: $(git log -1 --format='%h %s' "$c"): blocked identity $ident" >&2
+                fail=1
+            fi
+        done
+    done
+done
+
+if [ "$fail" -ne 0 ]; then
+    echo "Push refused. Reword (git rebase -i / commit --amend) or re-author those commits." >&2
+    exit 1
+fi

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Block commit messages carrying AI-agent attribution (co-author trailers,
+# "Generated with ..." footers, robot emoji).
+set -u
+. "$(git rev-parse --show-toplevel)/.githooks/lib-agent-patterns.sh"
+
+# Ignore comment lines git strips anyway (e.g. the verbose diff template).
+msg=$(mktemp)
+trap 'rm -f "$msg"' EXIT
+grep -v '^#' "$1" > "$msg"
+
+if hits=$(agent_msg_hit "$msg"); then
+    echo "ERROR: commit message contains AI-agent attribution:" >&2
+    printf '  %s\n' "$hits" >&2
+    echo "Remove those lines and commit again." >&2
+    exit 1
+fi

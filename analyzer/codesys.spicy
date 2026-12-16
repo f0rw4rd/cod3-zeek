@@ -1,0 +1,849 @@
+# CODESYS V3 protocol grammar (block driver -> router datagram -> channel ->
+# service -> tags).
+#
+# Design: the units below only do *framing*, which is length-delimited and
+# cannot desynchronise. Everything inside a frame (datagram header, channel
+# layer, service header, tags) is decoded by bounds-checked functions that never
+# throw, so a malformed or unknown inner layer is reported as an anomaly and
+# the rest of the connection keeps parsing.
+
+module CODESYS;
+
+import spicy;
+import zeek;
+
+# --------------------------------------------------------------------------
+# Limits
+# --------------------------------------------------------------------------
+
+# Block-driver frame upper bound.
+const MAX_FRAME: uint64 = 0x200000;
+# Largest service payload reassembled from continuation frames.
+# A channel message never exceeds the communication buffer the client asks
+# for (0x1F4000 from the IDE); allow slightly more.
+const MAX_REASSEMBLY: uint64 = 0x200000;
+# Messages being reassembled at once per connection (both directions).
+const MAX_PENDING_MESSAGES: uint64 = 64;
+# Max datagram the runtime's router accepts (6 <= len <= 513).
+const MAX_DATAGRAM: uint64 = 513;
+# Tag decoding limits (exported to Zeek).
+const MAX_TAGS: uint64 = 512;
+const MAX_TAG_DEPTH: uint64 = 8;
+const MAX_TAG_DATA: uint64 = 512;
+
+const PROTO_PLAIN: uint64 = 0xcd55;   # wire 55 cd: plaintext L7 (TaggedServiceWriter)
+const PROTO_SECURE: uint64 = 0x7557;  # wire 57 75: CmpSecureChannel (TLS) L7
+
+# --------------------------------------------------------------------------
+# Decoded message kinds (one per datagram / gateway frame)
+# --------------------------------------------------------------------------
+
+public type Kind = enum {
+    Empty,
+    NameServiceRequest,
+    NameServiceReply,
+    ChannelOpenRequest,
+    ChannelOpenReply,
+    ChannelClose,
+    ChannelAck,
+    ChannelKeepAlive,
+    ChannelFragment,   # data frame buffered for reassembly; no service yet
+    Service,           # a complete plaintext service request/reply
+    SecureService,     # a complete CmpSecureChannel (TLS) L7 blob
+    Unknown,
+};
+
+public type Transport = enum { TCP, SE, UDP, GATEWAY };
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+type Pending = struct {
+    buf: bytes;                # held by reference in the map and appended
+    need: uint64;              # in place, so no frame copies the buffer
+    seq: uint64;
+    ack: uint64;
+    crc: uint64;
+};
+
+# Per-connection context shared by both directions.
+public type Ctx = struct {
+    pending: map<bytes, Pending&>;
+    # Gateway requests awaiting their reply, by handle.
+    gw: map<uint64, GwReq>;
+    # Client data-block order per channel token (CVE-2026-127148).
+    blocks: map<bytes, BlockOrder>;
+};
+
+# Block numbers of client data frames on one channel: everything below
+# `next` has arrived; `ahead` holds blocks that arrived early.
+type BlockOrder = struct {
+    next: uint64;
+    ahead: set<uint64>;
+};
+
+const MAX_BLOCK_AHEAD = 256;
+const MAX_BLOCK_CHANNELS = 1024;
+
+type GwReq = struct {
+    command: uint64;    # class << 16 | op
+    channel: bytes;     # SEND_DATA / CLOSE_CHANNEL channel id
+    node: bytes;        # OPEN_CHANNEL target node address
+};
+
+const MAX_GW_PENDING = 1024;
+const NODEADDR_MAX_WORDS = 15;
+
+# One decoded tag, flattened. `parent` is the id of the enclosing parent tag
+# (0 at top level); parent tags are emitted too (with empty data) before their
+# children, so the tree can be rebuilt from (parent, id) order.
+public type TagRec = tuple<parent: uint64, depth: uint64, id: uint64, size: uint64, data: bytes>;
+
+public type ServiceMsg = struct {
+    token: bytes &default=b"";
+    seq: uint64 &default=0;
+    ack: uint64 &default=0;
+    from_client: bool &default=False;
+    proto: uint64 &default=0;
+    header_size: uint64 &default=0;
+    group: uint64 &default=0;
+    subgroup: uint64 &default=0;
+    command: uint64 &default=0;
+    session: uint64 &default=0;
+    content_size: uint64 &default=0;
+    payload_len: uint64 &default=0;
+    crc_ok: bool &default=True;
+    reassembled: bool &default=False;
+    tags_ok: bool &default=True;
+    tags_truncated: bool &default=False;
+    tags: vector<TagRec>;
+};
+
+# --------------------------------------------------------------------------
+# Bounds-checked helpers (never throw)
+# --------------------------------------------------------------------------
+
+function u8(d: bytes, off: uint64): uint64 {
+    if (off + 1 > |d|)
+        return 0;
+    return *d.at(off);
+}
+
+function u16le(d: bytes, off: uint64): uint64 {
+    if (off + 2 > |d|)
+        return 0;
+    return d.sub(off, off + 2).to_uint(spicy::ByteOrder::Little);
+}
+
+function u16be(d: bytes, off: uint64): uint64 {
+    if (off + 2 > |d|)
+        return 0;
+    return d.sub(off, off + 2).to_uint(spicy::ByteOrder::Big);
+}
+
+function u32le(d: bytes, off: uint64): uint64 {
+    if (off + 4 > |d|)
+        return 0;
+    return d.sub(off, off + 4).to_uint(spicy::ByteOrder::Little);
+}
+
+function u32be(d: bytes, off: uint64): uint64 {
+    if (off + 4 > |d|)
+        return 0;
+    return d.sub(off, off + 4).to_uint(spicy::ByteOrder::Big);
+}
+
+function slice(d: bytes, from_: uint64, to_: uint64): bytes {
+    local hi = to_;
+    if (from_ >= |d|)
+        return b"";
+    if (hi > |d|)
+        hi = |d|;
+    if (hi <= from_)
+        return b"";
+    return d.sub(from_, hi);
+}
+
+function crc32(d: bytes): uint64 {
+    return spicy::crc32_add(spicy::crc32_init(), d);
+}
+
+# LEB128 varint at `off`: (value, next offset, ok).
+function varint(d: bytes, off: uint64): tuple<uint64, uint64, bool> {
+    local v: uint64 = 0;
+    local shift: uint64 = 0;
+    local i = off;
+    while (i < |d| && shift < 64) {
+        local b: uint64 = *d.at(i);
+        v = v | ((b & 0x7f) << shift);
+        i = i + 1;
+        if ((b & 0x80) == 0)
+            return (v, i, True);
+        shift = shift + 7;
+    }
+    return (0, i, False);
+}
+
+# Result of flatten_tags().
+const TAGS_OK: uint64 = 0;
+const TAGS_MALFORMED: uint64 = 1;   # truncated varint / size past end / too deep
+const TAGS_LIMIT: uint64 = 2;       # well-formed so far, export cap reached
+
+# Flatten a run of tags into `out`. Stops at the first malformation or when
+# MAX_TAGS / MAX_TAG_DEPTH is reached.
+function flatten_tags(d: bytes, parent: uint64, depth: uint64, inout out: vector<TagRec>): uint64 {
+    local off: uint64 = 0;
+    while (off < |d|) {
+        if (|out| >= MAX_TAGS)
+            return TAGS_LIMIT;
+        local t_id = varint(d, off);
+        if (!t_id[2])
+            return TAGS_MALFORMED;
+        local t_sz = varint(d, t_id[1]);
+        if (!t_sz[2])
+            return TAGS_MALFORMED;
+        local start = t_sz[1];
+        local size = t_sz[0];
+        if (size > |d| - start)
+            return TAGS_MALFORMED;
+        local data = slice(d, start, start + size);
+        if ((t_id[0] & 0x80) != 0) {
+            out.push_back((parent, depth, t_id[0], size, b""));
+            if (depth + 1 >= MAX_TAG_DEPTH)
+                return TAGS_MALFORMED;
+            local rc = flatten_tags(data, t_id[0], depth + 1, out);
+            if (rc != TAGS_OK)
+                return rc;
+        } else {
+            out.push_back((parent, depth, t_id[0], size, slice(data, 0, MAX_TAG_DATA)));
+        }
+        off = start + size;
+    }
+    return TAGS_OK;
+}
+
+# Decode a complete L7 blob (plaintext service PDU or SecCh blob) into `m`.
+# Returns the message kind.
+function decode_l7(full: bytes, inout m: ServiceMsg, inout anomalies: vector<string>): Kind {
+    m.payload_len = |full|;
+    m.proto = u16le(full, 0);
+
+    if (m.proto == PROTO_SECURE)
+        return Kind::SecureService;
+
+    if (m.proto != PROTO_PLAIN || |full| < 16) {
+        anomalies.push_back("unknown_l7_protocol");
+        return Kind::Unknown;
+    }
+
+    # 55cd | hdr_size(u16) | group(u8) subgroup(u8) | command(u16) |
+    # session(u32) | content_size(u32) | [additional, to hdr_size] | tags
+    m.header_size = u16le(full, 2);
+    m.group = u8(full, 4);
+    m.subgroup = u8(full, 5);
+    m.command = u16le(full, 6);
+    m.session = u32le(full, 8);
+    m.content_size = u32le(full, 12);
+
+    if (m.header_size < 12) {
+        anomalies.push_back("service_header_too_short");
+        m.tags_ok = False;
+        return Kind::Service;
+    }
+
+    local tag_start = 4 + m.header_size;
+    if (tag_start + m.content_size > |full|) {
+        anomalies.push_back("service_content_truncated");
+        m.tags_ok = False;
+    }
+
+    local tag_data = slice(full, tag_start, tag_start + m.content_size);
+    local rc = flatten_tags(tag_data, 0, 0, m.tags);
+    if (rc == TAGS_MALFORMED) {
+        anomalies.push_back("malformed_tags");
+        m.tags_ok = False;
+    } else if (rc == TAGS_LIMIT) {
+        m.tags_truncated = True;
+    }
+
+    return Kind::Service;
+}
+
+# --------------------------------------------------------------------------
+# Name-service node info
+# --------------------------------------------------------------------------
+
+public type NodeInfo = tuple<node_name: string, device_name: string, vendor_name: string, serial: string,
+                             target_type: uint64, target_id: uint64, target_version: string>;
+
+function utf16(d: bytes): string {
+    return d.decode(spicy::Charset::UTF16LE, spicy::DecodeErrorStrategy::REPLACE);
+}
+
+function version_str(v: uint64): string {
+    return "%d.%d.%d.%d" % ((v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
+}
+
+# A runtime enumerated by the gateway's RESOLVE.
+public type GwNode = tuple<address: bytes, node_name: string, device_name: string, vendor_name: string,
+                           serial: string, target_type: uint64, target_id: uint64, target_version: string>;
+
+# NODEADDRESS: u16 word count + words. Returns the unpadded address, or empty
+# when the word count is out of range.
+function node_address(d: bytes, off: uint64): bytes {
+    local words = u16le(d, off);
+    if (words > NODEADDR_MAX_WORDS || off + 2 + 2 * words > |d|)
+        return b"";
+    return slice(d, off, off + 2 + 2 * words);
+}
+
+# One resolve record (its u32 size counts itself). Layouts: v2 has four u32
+# lengths at +0x54 and strings at +0x74 followed by the serial; v1 has three
+# lengths and strings at +0x60.
+function decode_gw_node(rec: bytes, inout ok: bool): GwNode {
+    local n1 = u32le(rec, 0x54);
+    local n2 = u32le(rec, 0x58);
+    local n3 = u32le(rec, 0x5c);
+    ok = n1 <= 0x400 && n2 <= 0x400 && n3 <= 0x400;
+    local names = 2 * (n1 + n2 + n3 + 3);
+    local pos: uint64 = 0x60;
+    local serial_len: uint64 = 0;
+    if (ok && |rec| >= 0x74) {
+        local n4 = u32le(rec, 0x60);
+        if (n4 <= 0x400 && 0x74 + names + n4 + 1 <= |rec|) {
+            pos = 0x74;
+            serial_len = n4;
+        }
+    }
+    if (ok && pos == 0x60 && pos + names > |rec|)
+        ok = False;
+
+    local node = "";
+    local device = "";
+    local vendor = "";
+    local serial = "";
+    if (ok) {
+        node = utf16(slice(rec, pos, pos + 2 * n1));
+        pos = pos + 2 * n1 + 2;
+        device = utf16(slice(rec, pos, pos + 2 * n2));
+        pos = pos + 2 * n2 + 2;
+        vendor = utf16(slice(rec, pos, pos + 2 * n3));
+        pos = pos + 2 * n3 + 2;
+        local s = slice(rec, pos, pos + serial_len).split1(b"\x00")[0];
+        serial = s.decode(spicy::Charset::ASCII, spicy::DecodeErrorStrategy::REPLACE);
+    }
+    return (node_address(rec, 0x08), node, device, vendor, serial,
+            u32le(rec, 0x48), u32le(rec, 0x4c), version_str(u32le(rec, 0x50)));  # type, id (as in the NS record)
+}
+
+function decode_resolve(body: bytes, inout nodes: vector<GwNode>, inout anomalies: vector<string>) {
+    local count = u32le(body, 0);
+    local off: uint64 = 4;
+    local i: uint64 = 0;
+    while (i < count && i < 256) {
+        local size = u32le(body, off);
+        if (size < 0x60 || off + size > |body|) {
+            anomalies.push_back("gateway_resolve_bad_record");
+            return;
+        }
+        local ok = True;
+        local n = decode_gw_node(slice(body, off, off + size), ok);
+        if (!ok) {
+            anomalies.push_back("gateway_resolve_bad_record");
+            return;
+        }
+        nodes.push_back(n);
+        off = off + size;
+        i = i + 1;
+    }
+}
+
+function decode_node_info(info: bytes): NodeInfo {
+    local node = "";
+    local device = "";
+    local vendor = "";
+    local serial = "";
+
+    if (|info| >= 40) {
+        local off: uint64 = 40;
+        local n1 = u16le(info, 6) * 2;
+        local n2 = u16le(info, 8) * 2;
+        local n3 = u16le(info, 10) * 2;
+        local sl = u16le(info, 28);
+        node = utf16(slice(info, off, off + n1));
+        off = off + n1 + 2;
+        device = utf16(slice(info, off, off + n2));
+        off = off + n2 + 2;
+        vendor = utf16(slice(info, off, off + n3));
+        off = off + n3 + 2;
+        local s = slice(info, off, off + sl).split1(b"\x00")[0];
+        serial = s.decode(spicy::Charset::ASCII, spicy::DecodeErrorStrategy::REPLACE);
+    }
+
+    return (node, device, vendor, serial, u32le(info, 12), u32le(info, 16), version_str(u32le(info, 20)));
+}
+
+# --------------------------------------------------------------------------
+# Datagram (router) + channel layer, decoded from one framed datagram
+# --------------------------------------------------------------------------
+
+type Datagram = unit(ctx: Ctx&, transport: Transport) {
+    var kind: Kind = Kind::Empty;
+    var anomalies: vector<string>;
+
+    # Router header.
+    var hop_count: uint64;
+    var header_length: uint64;
+    var packet_info: uint64;
+    var msg_type: uint64;
+    var recv_addr: bytes;
+    var send_addr: bytes;
+    var datagram_len: uint64;
+    var service_id: uint64;
+
+    # Name service.
+    var ns_cookie: uint64;
+    var ns_info: NodeInfo;
+
+    # Channel open / close.
+    var chan_version: uint64;
+    var chan_msg_id: uint64;
+    var chan_buffer_size: uint64;
+    var chan_reason: uint64;
+    var chan_id: uint64;
+    var chan_cookie: bytes;
+
+    # Channel ack / keepalive / data.
+    var token: bytes;
+    var seq: uint64;
+    # Client data frame that arrived while lower block numbers on its
+    # channel are still outstanding: how many, and the lowest one missing.
+    var blocks_outstanding: uint64;
+    var block_expected: uint64;
+    var svc: ServiceMsg;
+
+    raw: bytes &eod {
+        local d = self.raw;
+
+        # UDP block driver may or may not keep the 8-byte magic+length header.
+        if (|d| >= 8 && d.sub(0, 4) == b"\x00\x01\x17\xe8")
+            d = d.sub(8, |d|);
+
+        self.datagram_len = |d|;
+
+        if (|d| < 6 || u8(d, 0) != 0xc5) {
+            self.anomalies.push_back("bad_datagram_start");
+            self.kind = Kind::Unknown;
+            return;
+        }
+
+        if (|d| > MAX_DATAGRAM)
+            self.anomalies.push_back("datagram_oversize");
+
+        local b1 = u8(d, 1);
+        self.header_length = (b1 & 7) * 2;
+        self.hop_count = b1 >> 3;
+        self.packet_info = u8(d, 2);
+        self.msg_type = u8(d, 3);
+        local b5 = u8(d, 5);
+        local recv_len = (b5 & 0x0f) * 2;
+        local send_len = (b5 >> 4) * 2;
+
+        if (self.header_length < 6) {
+            self.anomalies.push_back("datagram_header_too_short");
+            self.kind = Kind::Unknown;
+            return;
+        }
+
+        local off = self.header_length;
+        local data_off = off + recv_len + send_len;
+        data_off = data_off + ((4 - (data_off % 4)) % 4);
+
+        if (data_off > |d|) {
+            self.anomalies.push_back("datagram_addresses_past_end");
+            self.kind = Kind::Unknown;
+            return;
+        }
+
+        self.recv_addr = slice(d, off, off + recv_len);
+        self.send_addr = slice(d, off + recv_len, off + recv_len + send_len);
+
+        local sec = slice(d, data_off, |d|);
+        if (|sec| < 2) {
+            self.anomalies.push_back("empty_service_section");
+            self.kind = Kind::Unknown;
+            return;
+        }
+
+        self.service_id = u16be(sec, 0);
+        decode_section(self, sec, ctx.pending, ctx.blocks);
+    }
+};
+
+# Channel layer (Kaspersky naming): byte0 = message type, byte1 = flags;
+# flags bit7 = sent by the client, bit0 = first block of a data message.
+function decode_section(inout dg: Datagram, sec: bytes, inout pending: map<bytes, Pending&>,
+                        inout blocks: map<bytes, BlockOrder>) {
+    local sid = dg.service_id;
+
+    if (sid == 0x02c2 || sid == 0x80c2) {
+        # Name service: sid | info_cmd(u16) | cookie(u32) [| node info]
+        dg.ns_cookie = u32le(sec, 4);
+        if (sid == 0x02c2) {
+            dg.kind = Kind::NameServiceRequest;
+        } else {
+            dg.kind = Kind::NameServiceReply;
+            dg.ns_info = decode_node_info(slice(sec, 8, |sec|));
+        }
+        return;
+    }
+
+    local mtype = sid >> 8;
+    local flags = sid & 0xff;
+
+    if (sid == 0xc300) {
+        # c3 00 | version(2) | crc(4) | msg_id(4) | buffer_size(4) | ...
+        dg.kind = Kind::ChannelOpenRequest;
+        dg.chan_version = u16be(sec, 2);
+        dg.chan_msg_id = u32le(sec, 8);
+        dg.chan_buffer_size = u32le(sec, 12);
+        if (|sec| < 16)
+            dg.anomalies.push_back("channel_open_truncated");
+        return;
+    }
+
+    if (sid == 0x8300) {
+        # 83 00 | version(2) | crc(4) | msg_id(4) | reason(2) | chan_id(2) |
+        # buffer_size(4) | ... | cookie(4, last)
+        dg.kind = Kind::ChannelOpenReply;
+        dg.chan_version = u16be(sec, 2);
+        dg.chan_msg_id = u32le(sec, 8);
+        dg.chan_reason = u16le(sec, 12);
+        dg.chan_id = u16le(sec, 14);
+        dg.chan_buffer_size = u32le(sec, 16);
+        if (|sec| >= 20) {
+            dg.chan_cookie = slice(sec, |sec| - 4, |sec|);
+            dg.token = slice(sec, 14, 16) + dg.chan_cookie;
+        } else
+            dg.anomalies.push_back("channel_open_reply_truncated");
+        return;
+    }
+
+    if (sid == 0xc400 || sid == 0x8400) {
+        # c4/84 00 | version(2) | crc(4) | chan_id(2) | reason(2) | cookie(4)
+        dg.kind = Kind::ChannelClose;
+        dg.chan_version = u16be(sec, 2);
+        dg.chan_id = u16le(sec, 8);
+        dg.chan_reason = u16le(sec, 10);
+        dg.chan_cookie = slice(sec, 12, 16);
+        dg.token = slice(sec, 8, 10) + dg.chan_cookie;
+        if (|sec| < 16)
+            dg.anomalies.push_back("channel_close_truncated");
+        # The channel is gone: drop its reassembly and block-order state.
+        delete pending[dg.token + b"C"];
+        delete pending[dg.token + b"S"];
+        delete blocks[dg.token];
+        return;
+    }
+
+    if (mtype == 0x02 || mtype == 0x03) {
+        # ack: 02 xx | token(6) | seq(4);  keepalive: 03 xx | token(6)
+        dg.kind = mtype == 0x02 ? Kind::ChannelAck : Kind::ChannelKeepAlive;
+        dg.token = slice(sec, 2, 8);
+        dg.seq = u32le(sec, 8);
+        return;
+    }
+
+    if (mtype == 0x01) {
+        decode_channel_data(dg, sec, (flags & 0x80) != 0, (flags & 0x01) != 0, pending, blocks);
+        return;
+    }
+
+    dg.kind = Kind::Unknown;
+    dg.anomalies.push_back("unknown_channel_service");
+}
+
+# Record a client data block; sets dg.blocks_outstanding when lower block
+# numbers have not arrived yet. Retransmits (below `next`) are ignored.
+function track_block(inout dg: Datagram, inout blocks: map<bytes, BlockOrder>) {
+    local b = dg.seq;
+    if (!(dg.token in blocks)) {
+        if (|blocks| >= MAX_BLOCK_CHANNELS)
+            blocks.clear();
+        local fresh: BlockOrder;
+        fresh.next = b + 1;     # first block seen (capture may start mid-channel)
+        blocks[dg.token] = fresh;
+        return;
+    }
+
+    local o = blocks[dg.token];
+    if (b < o.next || b in o.ahead)
+        return;
+
+    if (b == o.next) {
+        o.next = o.next + 1;
+        while (o.next in o.ahead) {
+            delete o.ahead[o.next];
+            o.next = o.next + 1;
+        }
+        blocks[dg.token] = o;
+        return;
+    }
+
+    # b > next: blocks next .. b-1 that have not arrived are outstanding.
+    local early: uint64 = 0;
+    for (x in o.ahead) {
+        if (x < b)
+            early = early + 1;
+    }
+    dg.blocks_outstanding = (b - o.next) - early;
+    dg.block_expected = o.next;
+
+    if (|o.ahead| >= MAX_BLOCK_AHEAD) {
+        # Give up on this window; resynchronise after the newest block.
+        o.ahead.clear();
+        o.next = b + 1;
+    } else
+        add o.ahead[b];
+    blocks[dg.token] = o;
+}
+
+function decode_channel_data(inout dg: Datagram, sec: bytes, from_client: bool, first: bool,
+                             inout pending: map<bytes, Pending&>, inout blocks: map<bytes, BlockOrder>) {
+    dg.token = slice(sec, 2, 8);
+    dg.seq = u32le(sec, 8);
+    local ack = u32le(sec, 12);
+    local key = dg.token + (from_client ? b"C" : b"S");
+
+    if (from_client && |sec| >= 16)
+        track_block(dg, blocks);
+
+    if (first) {
+        # 01 x1 | token(6) | seq | ack | total(4) | crc(4) | L7...
+        if (|sec| < 24) {
+            dg.kind = Kind::Unknown;
+            dg.anomalies.push_back("channel_data_truncated");
+            return;
+        }
+
+        local total = u32le(sec, 16);
+        local crc = u32le(sec, 20);
+        local chunk = slice(sec, 24, |sec|);
+
+        if (key in pending) {
+            dg.anomalies.push_back("channel_fragment_abandoned");
+            delete pending[key];
+        }
+
+        if (|chunk| >= total) {
+            finish_service(dg, slice(chunk, 0, total), from_client, dg.seq, ack, crc, False);
+            return;
+        }
+
+        if (total > MAX_REASSEMBLY) {
+            dg.kind = Kind::ChannelFragment;
+            dg.anomalies.push_back("channel_message_too_large");
+            return;
+        }
+
+        if (|pending| >= MAX_PENDING_MESSAGES) {
+            dg.anomalies.push_back("too_many_fragmented_messages");
+            pending.clear();
+        }
+
+        local p = new Pending;
+        p.buf = chunk;
+        p.need = total;
+        p.seq = dg.seq;
+        p.ack = ack;
+        p.crc = crc;
+        pending[key] = p;
+        dg.kind = Kind::ChannelFragment;
+        return;
+    }
+
+    # Continuation: 01 x0 | token(6) | seq | ack | data...
+    if (!(key in pending)) {
+        dg.kind = Kind::ChannelFragment;
+        dg.anomalies.push_back("channel_continuation_without_first");
+        return;
+    }
+
+    local data = slice(sec, 16, |sec|);
+    local p = pending[key];     # a reference: updates the stored message
+    p.buf += data;
+    if (|p.buf| >= p.need) {
+        delete pending[key];
+        finish_service(dg, slice(p.buf, 0, p.need), from_client, p.seq, p.ack, p.crc, True);
+        return;
+    }
+
+    dg.kind = Kind::ChannelFragment;
+}
+
+function finish_service(inout dg: Datagram, full: bytes, from_client: bool, seq: uint64, ack: uint64,
+                        crc: uint64, reassembled: bool) {
+    dg.svc.token = dg.token;
+    dg.svc.seq = seq;
+    dg.svc.ack = ack;
+    dg.svc.from_client = from_client;
+    dg.svc.reassembled = reassembled;
+    dg.svc.crc_ok = crc32(full) == crc;
+    if (!dg.svc.crc_ok)
+        dg.anomalies.push_back("channel_crc_mismatch");
+    dg.kind = decode_l7(full, dg.svc, dg.anomalies);
+}
+
+# --------------------------------------------------------------------------
+# Framing units
+# --------------------------------------------------------------------------
+
+# Standard block driver over TCP 11740-11743: [00 01 17 e8][u32 LE total][datagram]
+# After a capture gap or a broken frame, parsing resumes at the next
+# block-driver magic instead of ending for the rest of the connection.
+public type TCPStream = unit {
+    %context = Ctx;
+    : (TCPFrame(self.context()) &synchronize)[];
+};
+
+type TCPFrame = unit(ctx: Ctx&) {
+    %synchronize-at = b"\x00\x01\x17\xe8";
+    # Not a literal: a literal would act as list lookahead and silently end
+    # the frame list on bad magic instead of reporting the framing error.
+    magic: bytes &size=4 &requires=($$ == b"\x00\x01\x17\xe8");
+    frame_len: uint32 &byte-order=spicy::ByteOrder::Little &requires=($$ >= 8 && $$ <= MAX_FRAME);
+    dg: Datagram(ctx, Transport::TCP) &size=self.frame_len - 8;
+
+    on %synced { confirm; }
+};
+
+# Schneider CmpBlkDrvTcp (TCP 1105): [u32 BE datagram length][datagram]
+public type SEStream = unit {
+    %context = Ctx;
+    : SEFrame(self.context())[];
+};
+
+type SEFrame = unit(ctx: Ctx&) {
+    frame_len: uint32 &byte-order=spicy::ByteOrder::Big &requires=($$ >= 6 && $$ <= MAX_FRAME);
+    dg: Datagram(ctx, Transport::SE) &size=self.frame_len;
+};
+
+# UDP 1740-1743: one datagram per packet.
+public type UDPPacket = unit {
+    %context = Ctx;
+    dg: Datagram(self.context(), Transport::UDP);
+};
+
+# --------------------------------------------------------------------------
+# Gateway (TCP 1217): 16-byte header + body; SEND_DATA tunnels the L7 PDU.
+#   c2s: 6b6a77b6 | command(class u16, op u16) | handle(u32) | len(u32) | body
+#   s2c: 04efefb3 | handle(u32) | reply_type(u32) | len(u32) | body
+# --------------------------------------------------------------------------
+
+public type GatewayStream = unit {
+    %context = Ctx;
+    : (GatewayFrame(self.context()) &synchronize)[];
+};
+
+type GatewayFrame = unit(ctx: Ctx&) {
+    %synchronize-at = /(\x6b\x6a\x77\xb6|\x04\xef\xef\xb3)/;
+    on %synced { confirm; }
+
+    magic: bytes &size=4 &requires=($$ == b"\x6b\x6a\x77\xb6" || $$ == b"\x04\xef\xef\xb3");
+    field_a: uint32 &byte-order=spicy::ByteOrder::Little;
+    field_b: uint32 &byte-order=spicy::ByteOrder::Little;
+    frame_len: uint32 &byte-order=spicy::ByteOrder::Little &requires=($$ <= 2 * MAX_FRAME);
+    body: bytes &size=self.frame_len;
+
+    var from_client: bool;
+    var command_class: uint64;
+    var command_op: uint64;
+    var handle: uint64;
+    var reply_type: uint64;
+    var kind: Kind = Kind::Empty;
+    var svc: ServiceMsg;
+    var anomalies: vector<string>;
+    # Reply: the request it answers (0 when unknown), its status (high u16 of
+    # field_b) and, for a final reply, what it carried.
+    var request_command: uint64;
+    var status: uint64;
+    var progress: bool;
+    var open_node: bytes;           # OPEN_CHANNEL request target / reply's request target
+    var open_channel: bytes;        # OPEN_CHANNEL reply channel id
+    var open_buffer: uint64;
+    var resolve_done: bool;
+    var resolve_nodes: vector<GwNode>;
+
+    on body {
+        # Direction comes from the TCP side, not from the magic: a client
+        # frame carrying the reply magic must not consume a pending request.
+        self.from_client = zeek::is_orig();
+        if (self.from_client != (self.magic == b"\x6b\x6a\x77\xb6")) {
+            self.anomalies.push_back("gateway_direction_mismatch");
+            return;
+        }
+        if (self.from_client) {
+            self.command_class = self.field_a & 0xffff;
+            self.command_op = self.field_a >> 16;
+            self.handle = self.field_b;
+            local req: GwReq;
+            req.command = self.field_a;
+            if (self.field_a == 0x00010003) {            # OPEN_CHANNEL
+                self.open_node = node_address(self.body, 4);
+                req.node = self.open_node;
+            } else if (self.field_a == 0x00030003 || self.field_a == 0x00020003) {
+                req.channel = slice(self.body, 0, 4);
+            }
+            if (|ctx.gw| >= MAX_GW_PENDING)
+                ctx.gw.clear();
+            ctx.gw[self.handle] = req;
+        } else {
+            self.handle = self.field_a;
+            self.reply_type = self.field_b & 0xffff;
+            self.status = self.field_b >> 16;
+            self.progress = self.reply_type == 3;
+            if (self.handle in ctx.gw) {
+                local r = ctx.gw[self.handle];
+                self.request_command = r.command;
+                self.svc.token = r.channel;
+                self.open_node = r.node;
+                if (!self.progress)
+                    delete ctx.gw[self.handle];
+            }
+            if (!self.progress && self.request_command == 0x00010003) {
+                self.open_channel = slice(self.body, 0, 4);
+                self.open_buffer = u32le(self.body, 4);
+            }
+            if (!self.progress && self.request_command == 0x00030101) {
+                self.resolve_done = True;
+                if (self.status == 0)
+                    decode_resolve(self.body, self.resolve_nodes, self.anomalies);
+            }
+        }
+
+        # Locate a tunnelled L7 blob: SEND_DATA request body is
+        # channel(4) | len(4) | L7; a reply carries L7 at offset 0 or 4.
+        local l7 = b"";
+        local proto0 = u16le(self.body, 0);
+        local proto4 = u16le(self.body, 4);
+        local proto8 = u16le(self.body, 8);
+
+        if (self.from_client && self.command_class == 3 && self.command_op == 3) {
+            self.svc.token = slice(self.body, 0, 4);
+            l7 = slice(self.body, 8, |self.body|);
+        } else if (!self.from_client && (proto0 == PROTO_PLAIN || proto0 == PROTO_SECURE)) {
+            l7 = self.body;
+        } else if (!self.from_client && (proto4 == PROTO_PLAIN || proto4 == PROTO_SECURE)) {
+            l7 = slice(self.body, 4, |self.body|);
+        } else if (!self.from_client && (proto8 == PROTO_PLAIN || proto8 == PROTO_SECURE)) {
+            l7 = slice(self.body, 8, |self.body|);
+        }
+
+        if (|l7| >= 4) {
+            self.svc.from_client = self.from_client;
+            self.svc.seq = self.handle;
+            self.kind = decode_l7(l7, self.svc, self.anomalies);
+        }
+    }
+};
