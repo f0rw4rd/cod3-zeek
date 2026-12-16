@@ -74,6 +74,9 @@ for cap in "${captures[@]}"; do
     cap=$(realpath "$cap")
     out="${cap%.*}_logs"
     mkdir -p "$out"
+    # Zeek only writes the logs it has rows for: drop the last run's, or a
+    # stale notice.log would survive a run without notices.
+    rm -f "$out"/*.log
     echo "$cap -> $out/"
     if ! (cd "$out" && "${ZEEK[@]}" -r "$cap" "${extra[@]}"); then
         echo "  zeek failed on $cap" >&2
