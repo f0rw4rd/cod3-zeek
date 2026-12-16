@@ -189,8 +189,8 @@ it against the example capture and publishes it for every version tag.
 ### Zeek package
 
 ```sh
-zkg install /path/to/cod3-zeek        # builds build/codesys.hlto with spicyz
-zeek -r trace.pcap codesys            # or @load packages
+zkg install https://github.com/f0rw4rd/cod3-zeek   # builds the analyzer with spicyz, runs the tests
+zeek -r trace.pcap cod3-zeek                       # or: @load packages (in local.zeek)
 ```
 
 You need Zeek ≥ 7.2 with Spicy support (`spicyz`), a C++ compiler and the
