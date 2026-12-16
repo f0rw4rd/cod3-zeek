@@ -5,3 +5,4 @@ __pycache__/
 .cod3-private.yaml
 /*.log
 /testing/Traces/
+*_logs/

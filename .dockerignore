@@ -1,0 +1,6 @@
+*
+!analyzer/*.spicy
+!analyzer/*.evt
+!scripts/
+!docker/entrypoint.sh
+!LICENSE
