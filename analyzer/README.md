@@ -193,7 +193,9 @@ zkg install /path/to/cod3-zeek        # builds build/codesys.hlto with spicyz
 zeek -r trace.pcap codesys            # or @load packages
 ```
 
-You need Zeek ≥ 7.1 with Spicy support (`spicyz`) and a C++ compiler.
+You need Zeek ≥ 7.2 with Spicy support (`spicyz`), a C++ compiler and the
+libpcap headers (tested with 7.2.0, 7.2.2, 8.0.4 and 9.0.2; 7.1 lacks the
+UTF-16 charset the analyzer uses).
 
 ## Develop without a local Zeek
 
