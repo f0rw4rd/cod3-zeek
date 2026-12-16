@@ -29,18 +29,18 @@ alerts you when someone scans them, guesses passwords or changes a program
 without logging in. It only listens and never talks to a PLC.
 
 **What you need:** a copy of the traffic (a mirror port, a network TAP or a
-saved `.pcap` file) and [Zeek](https://zeek.org), a free network monitor. For
-a first try, Docker is enough.
+saved `.pcap` file) and Docker. The image contains
+[Zeek](https://zeek.org), a free network monitor, with this package built in.
 
-**Try it on a capture:**
+**Try it on a capture.** In the folder that holds your capture, run:
 
 ```sh
-git clone https://github.com/f0rw4rd/cod3-zeek
-cd cod3-zeek
-tools/run-zeek.sh build                    # once: build the analyzer
-cp /path/to/capture.pcapng .               # the capture must be in this folder
-tools/run-zeek.sh zeek -r capture.pcapng   # analyze it
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/f0rw4rd/cod3-zeek capture.pcapng
 ```
+
+The logs go to `capture_logs/`, and the command prints a summary of the
+alerts. No capture at hand? [`examples/`](examples/) has a benign
+engineering session to try it on.
 
 **Read the results:**
 - `notice.log`: the alerts. Start here.
@@ -51,8 +51,9 @@ tools/run-zeek.sh zeek -r capture.pcapng   # analyze it
 PLC, but not what they do (see
 [Encrypted traffic](analyzer/README.md#encrypted-traffic)).
 
-To monitor permanently, install the package on a Zeek sensor
-(see [Install](analyzer/README.md#install)).
+To monitor a mirror port live, run the image with `--net=host
+--cap-add=NET_RAW --cap-add=NET_ADMIN ... -i eth1`, or install the package on
+a Zeek sensor (see [Install](analyzer/README.md#install)).
 
 ## Why
 

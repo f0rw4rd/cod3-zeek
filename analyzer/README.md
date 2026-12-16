@@ -168,6 +168,26 @@ missed four of these detections and raised a false gateway-scan alert.
 
 ## Install
 
+### Docker image
+
+`ghcr.io/f0rw4rd/cod3-zeek` is Zeek with this package built in. Its entry
+point takes captures relative to `/data` and writes the logs of
+`NAME.pcapng` to `NAME_logs/` next to it:
+
+```sh
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/f0rw4rd/cod3-zeek a.pcapng b.pcap
+docker run --rm -v "$PWD":/data ghcr.io/f0rw4rd/cod3-zeek a.pcapng -- CODESYS::notice_changes=T
+docker run --rm --net=host --cap-add=NET_RAW --cap-add=NET_ADMIN \
+    -v "$PWD":/data ghcr.io/f0rw4rd/cod3-zeek -i eth1      # live, logs in live_logs/
+```
+
+Arguments after `--` go to Zeek: option redefs, or your own scripts in the
+mounted folder. `docker build -t cod3-zeek .` builds the image locally from
+the `Dockerfile` in the repository root. A GitHub workflow builds it, checks
+it against the example capture and publishes it for every version tag.
+
+### Zeek package
+
 ```sh
 zkg install /path/to/cod3-zeek        # builds build/codesys.hlto with spicyz
 zeek -r trace.pcap codesys            # or @load packages
