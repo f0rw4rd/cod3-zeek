@@ -14,5 +14,5 @@ notices, so it shows what normal engineering traffic looks like in
 `codesys.log`, `codesys_channel.log` and `codesys_device.log`.
 
 ```sh
-docker run --rm -v "$PWD/examples":/data ghcr.io/f0rw4rd/cod3-zeek engineering_file_download.pcapng
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD/examples":/data ghcr.io/f0rw4rd/cod3-zeek engineering_file_download.pcapng
 ```
